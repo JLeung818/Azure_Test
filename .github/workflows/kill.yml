@@ -1,0 +1,62 @@
+name: kill
+
+on:
+  workflow_run:
+    workflows: ["create"]
+    types: [completed]
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: tf-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: true
+
+env:
+  TF_IN_AUTOMATION: true
+  ARM_USE_OIDC: true
+  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  TFVARS_PATH: terraform/envs/stage2-ssh.tfvars
+
+  TFSTATE_RG: ${{ secrets.TF_STATE_RESOURCE_GROUP }}
+  TFSTATE_STORAGE: ${{ secrets.TF_STATE_STORAGE_ACCOUNT }}
+  TFSTATE_CONTAINER: ${{ secrets.TF_STATE_CONTAINER || 'tfstate' }}
+  TFSTATE_KEY: ${{ secrets.TF_STATE_KEY || format('playnet/{0}.tfstate', github.event.workflow_run.head_branch) }}
+
+jobs:
+  destroy:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout same ref as "create"
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.8.5
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Terraform Init (remote backend)
+        working-directory: terraform
+        run: |
+          terraform init -input=false \
+            -backend-config="resource_group_name=$TFSTATE_RG" \
+            -backend-config="storage_account_name=$TFSTATE_STORAGE" \
+            -backend-config="container_name=$TFSTATE_CONTAINER" \
+            -backend-config="key=$TFSTATE_KEY"
+
+      - name: Terraform Destroy (kill)
+        working-directory: terraform
+        run: terraform destroy -input=false -auto-approve -var-file="$TFVARS_PATH"

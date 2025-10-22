@@ -1,0 +1,17 @@
+
+---
+
+### `.gitignore`
+```gitignore
+# terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+crash.log
+.terraform.lock.hcl
+
+# local secrets/keys
+*.pem
+*.key
+*.pub
+.env

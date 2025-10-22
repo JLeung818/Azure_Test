@@ -2,9 +2,13 @@ name: create
 
 on:
   push:
-    branches:
-      - "**"
+    branches: ["**"]
   workflow_dispatch:
+    inputs:
+      auth:
+        description: "Auth mode: ssh or password"
+        required: false
+        default: "ssh"
 
 permissions:
   id-token: write
@@ -20,12 +24,12 @@ env:
   ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
   ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
   ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-  TFVARS_PATH: terraform/envs/stage2-ssh.tfvars
 
+  # Remote state (set these as repo secrets/vars)
   TFSTATE_RG: ${{ secrets.TF_STATE_RESOURCE_GROUP }}
   TFSTATE_STORAGE: ${{ secrets.TF_STATE_STORAGE_ACCOUNT }}
   TFSTATE_CONTAINER: ${{ secrets.TF_STATE_CONTAINER || 'tfstate' }}
-  TFSTATE_KEY: ${{ secrets.TF_STATE_KEY || 'playnet/${{ github.ref_name }}.tfstate' }}
+  TFSTATE_KEY: ${{ secrets.TF_STATE_KEY || format('playnet/{0}.tfstate', github.ref_name) }}
 
 jobs:
   apply:
@@ -53,6 +57,56 @@ jobs:
             --auth-mode login \
             --public-access off
 
+      # ----- Load auth mode & secrets into TF_VAR_* envs
+      - name: Configure Terraform variables from secrets
+        shell: bash
+        run: |
+          # Decide auth mode: input > secret > default ssh
+          AUTH="${{ github.event.inputs.auth }}"
+          if [ -z "$AUTH" ]; then AUTH="${{ secrets.VM_AUTH_MODE }}"; fi
+          if [ -z "$AUTH" ]; then AUTH="ssh"; fi
+          echo "Auth mode: $AUTH"
+
+          if [ "$AUTH" = "ssh" ]; then
+            echo "TF_VAR_disable_password_authentication=true" >> $GITHUB_ENV
+
+            # SSH public key (as one line "ssh-ed25519 AAAA... user@host")
+            if [ -z "${{ secrets.VM_SSH_PUBLIC_KEY }}" ]; then
+              echo "ERROR: Secret VM_SSH_PUBLIC_KEY is required for SSH mode." >&2
+              exit 1
+            fi
+            echo "TF_VAR_ssh_public_key=${{ secrets.VM_SSH_PUBLIC_KEY }}" >> $GITHUB_ENV
+
+            # Write private key to file for the provisioner connection
+            if [ -z "${{ secrets.VM_SSH_PRIVATE_KEY }}" ]; then
+              echo "ERROR: Secret VM_SSH_PRIVATE_KEY is required for SSH mode." >&2
+              exit 1
+            fi
+            mkdir -p ~/.ssh
+            KEYFILE=~/.ssh/gha_id
+            printf "%s" "${{ secrets.VM_SSH_PRIVATE_KEY }}" > "$KEYFILE"
+            chmod 600 "$KEYFILE"
+            echo "TF_VAR_ssh_private_key_path=$KEYFILE" >> $GITHUB_ENV
+          else
+            echo "TF_VAR_disable_password_authentication=false" >> $GITHUB_ENV
+            if [ -z "${{ secrets.VM_ADMIN_PASSWORD }}" ]; then
+              echo "ERROR: Secret VM_ADMIN_PASSWORD is required for password mode." >&2
+              exit 1
+            fi
+            echo "TF_VAR_admin_password=${{ secrets.VM_ADMIN_PASSWORD }}" >> $GITHUB_ENV
+          fi
+
+          # Optional hardening: limit SSH source CIDRs (expects JSON list string)
+          if [ -n "${{ secrets.VM_ALLOWED_SSH_CIDRS }}" ]; then
+            echo 'TF_VAR_allowed_ssh_cidrs=${{ secrets.VM_ALLOWED_SSH_CIDRS }}' >> $GITHUB_ENV
+          fi
+
+          # Optional overrides for prefix/location/vm_size/admin_username
+          if [ -n "${{ secrets.VM_PREFIX }}" ]; then echo "TF_VAR_prefix=${{ secrets.VM_PREFIX }}" >> $GITHUB_ENV; fi
+          if [ -n "${{ secrets.VM_LOCATION }}" ]; then echo "TF_VAR_location=${{ secrets.VM_LOCATION }}" >> $GITHUB_ENV; fi
+          if [ -n "${{ secrets.VM_SIZE }}" ]; then echo "TF_VAR_vm_size=${{ secrets.VM_SIZE }}" >> $GITHUB_ENV; fi
+          if [ -n "${{ secrets.VM_ADMIN_USERNAME }}" ]; then echo "TF_VAR_admin_username=${{ secrets.VM_ADMIN_USERNAME }}" >> $GITHUB_ENV; fi
+
       - name: Terraform Init (remote backend)
         working-directory: terraform
         run: |
@@ -72,11 +126,11 @@ jobs:
 
       - name: Terraform Plan
         working-directory: terraform
-        run: terraform plan -input=false -var-file="$TFVARS_PATH"
+        run: terraform plan -input=false
 
       - name: Terraform Apply (create)
         working-directory: terraform
-        run: terraform apply -input=false -auto-approve -var-file="$TFVARS_PATH"
+        run: terraform apply -input=false -auto-approve
 
       - name: Show Outputs
         working-directory: terraform

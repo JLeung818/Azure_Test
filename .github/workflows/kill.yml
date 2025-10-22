@@ -1,16 +1,23 @@
 name: kill
 
 on:
-  workflow_run:
-    workflows: ["create"]
-    types: [completed]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to destroy (state key uses this)"
+        required: true
+        default: "main"
+      auth:
+        description: "Auth mode used during create (ssh or password) – only needed if provisioners depend on it"
+        required: false
+        default: "ssh"
 
 permissions:
   id-token: write
   contents: read
 
 concurrency:
-  group: tf-${{ github.event.workflow_run.head_branch }}
+  group: tf-${{ github.event.inputs.branch }}
   cancel-in-progress: true
 
 env:
@@ -19,23 +26,21 @@ env:
   ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
   ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
   ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-  TFVARS_PATH: terraform/envs/stage2-ssh.tfvars
 
   TFSTATE_RG: ${{ secrets.TF_STATE_RESOURCE_GROUP }}
   TFSTATE_STORAGE: ${{ secrets.TF_STATE_STORAGE_ACCOUNT }}
   TFSTATE_CONTAINER: ${{ secrets.TF_STATE_CONTAINER || 'tfstate' }}
-  TFSTATE_KEY: ${{ secrets.TF_STATE_KEY || format('playnet/{0}.tfstate', github.event.workflow_run.head_branch) }}
+  TFSTATE_KEY: ${{ secrets.TF_STATE_KEY || format('playnet/{0}.tfstate', github.event.inputs.branch) }}
 
 jobs:
   destroy:
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout same ref as "create"
+      - name: Checkout chosen branch
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.event.inputs.branch }}
 
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -48,6 +53,27 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
+      # If your config uses provisioners that expect specific auth, set TF_VARs the same way:
+      - name: Configure TF vars (match create)
+        shell: bash
+        run: |
+          AUTH="${{ github.event.inputs.auth }}"
+          if [ -z "$AUTH" ]; then AUTH="${{ secrets.VM_AUTH_MODE }}"; fi
+          if [ -z "$AUTH" ]; then AUTH="ssh"; fi
+
+          if [ "$AUTH" = "ssh" ]; then
+            echo "TF_VAR_disable_password_authentication=true" >> $GITHUB_ENV
+            if [ -n "${{ secrets.VM_SSH_PUBLIC_KEY }}" ]; then
+              echo "TF_VAR_ssh_public_key=${{ secrets.VM_SSH_PUBLIC_KEY }}" >> $GITHUB_ENV
+            fi
+            # Private key not required for destroy; skip writing it.
+          else
+            echo "TF_VAR_disable_password_authentication=false" >> $GITHUB_ENV
+            if [ -n "${{ secrets.VM_ADMIN_PASSWORD }}" ]; then
+              echo "TF_VAR_admin_password=${{ secrets.VM_ADMIN_PASSWORD }}" >> $GITHUB_ENV
+            fi
+          fi
+
       - name: Terraform Init (remote backend)
         working-directory: terraform
         run: |
@@ -57,6 +83,6 @@ jobs:
             -backend-config="container_name=$TFSTATE_CONTAINER" \
             -backend-config="key=$TFSTATE_KEY"
 
-      - name: Terraform Destroy (kill)
+      - name: Terraform Destroy
         working-directory: terraform
-        run: terraform destroy -input=false -auto-approve -var-file="$TFVARS_PATH"
+        run: terraform destroy -input=false -auto-approve
